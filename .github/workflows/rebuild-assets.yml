@@ -1,0 +1,129 @@
+name: Rebuild sim assets
+
+# Regenerates the asset bundle from an innate-os checkout and (optionally)
+# publishes it as a release here. Manual only: baking is expensive and a new
+# bundle is not wanted on every push.
+#
+# Defaults to a DRY RUN. tools/publish_assets.py without --publish builds and
+# verifies the tarball and prints the tag it would get, uploading nothing and
+# leaving sim-assets.lock untouched. Because the tarball is deterministic
+# (sorted entries, zeroed metadata), a dry run against an unchanged checkout
+# must reproduce the currently pinned tag -- which makes this workflow a
+# reproducibility check as much as a publisher.
+
+on:
+  workflow_dispatch:
+    inputs:
+      innate_os_ref:
+        description: innate-os ref to build from
+        type: string
+        default: main
+      rebake:
+        description: Re-run CoACD room decomposition (slow) instead of reusing the seeded hulls
+        type: boolean
+        default: false
+      publish:
+        description: Publish a release here (off = dry run; build, verify, print the tag)
+        type: boolean
+        default: false
+
+jobs:
+  rebuild:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      # Only used when publish=true: tools/publish_assets.py shells out to
+      # `gh release create --repo innate-inc/innate-sim-assets`, which is this
+      # repo, so the job's own GITHUB_TOKEN is enough. Writing the updated
+      # sim-assets.lock back to innate-os is deliberately NOT done here -- see
+      # the summary step.
+      contents: write
+
+    steps:
+      - name: Check out innate-os
+        uses: actions/checkout@v4
+        with:
+          repository: innate-inc/innate-os
+          ref: ${{ inputs.innate_os_ref }}
+          path: innate-os
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: innate-os/sim/viewer/package-lock.json
+
+      - name: Seed the generated store from the pinned bundle
+        # The pipeline cannot start from a clean checkout. sim/assets,
+        # sim/viewer/public and sim/viewer/assets are all gitignored, and the
+        # raw inputs live only inside them -- split_apartment_obj.py reads
+        # sim/viewer/assets/apartment_obj/apartment.obj, and publish_assets.py
+        # carries public/models, public/robot and assets/apartment_obj over
+        # "from the checkout". None of that is in any repo, so the bundle is
+        # self-perpetuating: you regenerate it from the previous one.
+        #
+        # Extracting the pinned bundle restores exactly those inputs. Reuses
+        # the launcher's own ensure_sim_assets so the layout, the checksum
+        # check and the tar path-traversal guards stay in one place.
+        working-directory: innate-os
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, "sim/launcher")
+          from runtime import ensure_sim_assets
+          ensure_sim_assets({"sim_repo": pathlib.Path("sim").resolve()})
+          PY
+
+      - name: Bake rooms
+        if: ${{ inputs.rebake }}
+        working-directory: innate-os/sim
+        # Decomposes all five rooms in parallel via CoACD. Slow; off by
+        # default. Without it the seeded hulls are reused and the bundle is
+        # reassembled around them.
+        run: ./tools/bake_all_rooms.sh
+
+      - name: Build the bundle
+        if: ${{ !inputs.publish }}
+        working-directory: innate-os/sim
+        run: uv run tools/publish_assets.py
+
+      - name: Build and publish the bundle
+        if: ${{ inputs.publish }}
+        working-directory: innate-os/sim
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: uv run tools/publish_assets.py --publish
+
+      - name: Summarise
+        if: always()
+        working-directory: innate-os
+        run: |
+          {
+            echo "### Sim asset rebuild"
+            echo
+            echo "- innate-os ref: \`${{ inputs.innate_os_ref }}\`"
+            echo "- rebake: \`${{ inputs.rebake }}\`"
+            echo "- publish: \`${{ inputs.publish }}\`"
+            echo
+            echo '#### sim/sim-assets.lock'
+            echo '```json'
+            cat sim/sim-assets.lock
+            echo '```'
+            if [ "${{ inputs.publish }}" = "true" ]; then
+              echo
+              echo '> The lock above was updated in this runner only. Copy it into'
+              echo '> `sim/sim-assets.lock` in innate-os and open a PR there -- until'
+              echo '> that lands, `./innate-sim up` still fetches the previous bundle.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the lock file
+        if: ${{ inputs.publish }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-assets.lock
+          path: innate-os/sim/sim-assets.lock
